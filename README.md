@@ -23,9 +23,9 @@ type Observer interface {
 }
 ```
 
-The bundled signal adapter is push mode (`--signal-mode=push`, `pkg/heartbeat`):
+Two signal adapters are bundled:
 
-1. **Push mode (`--signal-mode=push`, `pkg/heartbeat`)**:
+1. **Default — Push mode (`--signal-mode=push`, `pkg/heartbeat`)**:
    - A lightweight `hostNetwork` DaemonSet (`cmd/agent`) probes kubelet's local
      loopback `http://127.0.0.1:10248/healthz` (`PingHealthz`) and pushes HTTP
      heartbeats (`POST /v1/heartbeat`) to the detector Deployment.
@@ -46,6 +46,9 @@ The bundled signal adapter is push mode (`--signal-mode=push`, `pkg/heartbeat`):
    - **Monitored node membership**: Evaluated from the `Node` informer cache,
      not solely from the in-memory heartbeat map, so nodes that die before a
      failover still expire after grace rather than becoming invisible.
+2. **Optional — Pull mode (`--signal-mode=pull`, `pkg/prober`)**:
+   - Directly probes kubelet's HTTPS `:10250/healthz` endpoint for each node
+     using the detector's `Node` informer and `KubeletHealthzProber`.
 
 ## KEP-6371 Safety & Contract Guarantees
 
@@ -107,6 +110,29 @@ kubectl apply -f manifests/daemonset.yaml
 For heterogeneous clusters where only a subset of nodes run the agent DaemonSet,
 pass `--node-selector=<selector>` (for example, `kubernetes.io/os=linux`) to
 `/detector`.
+
+### Pull mode
+
+For `--signal-mode=pull`, omit the agent DaemonSet and configure the detector
+Deployment to use a separate identity for kubelet probes. With fine-grained
+kubelet authorization, grant that identity only `get` on `nodes/healthz`.
+The detector never falls back to its API server credentials. Mount one of:
+
+- A client certificate and key (`--kubelet-client-certificate` and
+  `--kubelet-client-key`, preferred).
+- A dedicated token (`--kubelet-bearer-token-file`). Do not reuse the detector's
+  ServiceAccount token: each kubelet receives the bearer token.
+
+Set `--kubelet-certificate-authority` if kubelet serving certificates use a
+separate CA. Bearer tokens require TLS certificate verification.
+
+**Probe timeout:** The detector treats HTTP `401` and `403` responses and HTTP
+`500` responses starting with `Authorization error` as inconclusive. Kubelet
+`TokenReview` and `SubjectAccessReview` webhook retries can exceed the default
+`5s` timeout. If the probe times out first, the detector counts the node as
+unhealthy. Increase `--probe-timeout` to cover webhook backoff and request
+latency in your cluster, keeping in mind that longer timeouts can also delay
+detection of an unresponsive kubelet.
 
 ## Development & Testing
 

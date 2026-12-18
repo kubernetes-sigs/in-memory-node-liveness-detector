@@ -27,6 +27,10 @@ metadata:
   name: in-memory-node-liveness-agent
   namespace: kube-system
 ---
+# For --signal-mode=pull, use a dedicated kubelet probe identity, not the
+# detector ServiceAccount bound to this role. With fine-grained kubelet
+# authorization, grant the probe identity only get on nodes/healthz in a
+# separate ClusterRole.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

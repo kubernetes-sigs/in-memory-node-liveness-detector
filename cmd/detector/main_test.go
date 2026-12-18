@@ -83,6 +83,106 @@ func TestOptionsValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "pull mode requires explicit kubelet credentials",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "  "
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects bearer token with insecure skip verify",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletInsecureTLS = true
+				o.kubeletBearerTokenFile = "/tmp/token"
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects cert without key",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletCertFile = "/tmp/client.crt"
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects port 0",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.kubeletPort = 0
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects port > 65535",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.kubeletPort = 70000
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects blank healthz path",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.kubeletHealthzPath = "  "
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects healthz path with query",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.kubeletHealthzPath = "/healthz?x=1"
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects CA with insecure skip verify",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletCertFile = "/tmp/client.crt"
+				o.kubeletKeyFile = "/tmp/client.key"
+				o.kubeletCAFile = "/tmp/ca.crt"
+				o.kubeletInsecureTLS = true
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode rejects client cert with bearer token file",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletCertFile = "/tmp/client.crt"
+				o.kubeletKeyFile = "/tmp/client.key"
+				o.kubeletBearerTokenFile = "/tmp/token"
+			},
+			wantErr: true,
+		},
+		{
+			name: "pull mode allows empty listen addr",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.heartbeatListenAddr = ""
+			},
+			wantErr: false,
+		},
+		{
+			name: "pull mode rejects invalid listen addr",
+			mutate: func(o *options) {
+				o.signalMode = signalModePull
+				o.kubeletBearerTokenFile = "/tmp/token"
+				o.heartbeatListenAddr = ":notaport"
+			},
+			wantErr: true,
+		},
+		{
 			name: "leader elect rejects sub-second recovery deadline",
 			mutate: func(o *options) {
 				o.leaderElect = true
@@ -191,10 +291,21 @@ func TestOptionsValidate(t *testing.T) {
 }
 
 func TestAddFlagsParsing(t *testing.T) {
-	o := defaultOptions()
-	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-	o.addFlags(fs)
-	args := []string{
+	parse := func(t *testing.T, args ...string) *options {
+		t.Helper()
+		o := defaultOptions()
+		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		o.addFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if err := o.validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		return o
+	}
+
+	o := parse(t,
 		"--signal-mode=push",
 		"--heartbeat-listen-addr=:9090",
 		"--heartbeat-grace-period=45s",
@@ -207,13 +318,7 @@ func TestAddFlagsParsing(t *testing.T) {
 		"--write-retry-backoff-max=2m",
 		"--node-selector=kubernetes.io/os=linux",
 		"--leader-elect=true",
-	}
-	if err := fs.Parse(args); err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if err := o.validate(); err != nil {
-		t.Fatalf("validate: %v", err)
-	}
+	)
 	if o.heartbeatListenAddr != ":9090" || o.heartbeatGracePeriod != 45*time.Second ||
 		o.detectorCfg.MaxConsecutivePauseResets != 4 ||
 		o.detectorCfg.GracefulShutdownGrace != 3*time.Minute ||
@@ -223,6 +328,28 @@ func TestAddFlagsParsing(t *testing.T) {
 		o.detectorCfg.WriteRetryBackoffMax != 2*time.Minute {
 		t.Fatalf("unexpected parsed options: %+v", o)
 	}
+
+	t.Run("pull with mTLS", func(t *testing.T) {
+		o := parse(t, "--signal-mode=pull", "--kubelet-port=10443", "--kubelet-healthz-path=/healthz/ping",
+			"--kubelet-certificate-authority=ca.crt", "--kubelet-client-certificate=client.crt", "--kubelet-client-key=client.key")
+		if o.signalMode != signalModePull || o.kubeletPort != 10443 || o.kubeletHealthzPath != "/healthz/ping" ||
+			o.kubeletCAFile != "ca.crt" || o.kubeletCertFile != "client.crt" || o.kubeletKeyFile != "client.key" || o.kubeletInsecureTLS {
+			t.Fatalf("unexpected parsed options: %+v", o)
+		}
+	})
+	t.Run("pull with bearer token file", func(t *testing.T) {
+		o := parse(t, "--signal-mode=pull", "--kubelet-bearer-token-file=probe.token")
+		if o.kubeletBearerTokenFile != "probe.token" {
+			t.Fatalf("kubelet bearer token file = %q, want probe.token", o.kubeletBearerTokenFile)
+		}
+	})
+	t.Run("pull with insecure skip verify", func(t *testing.T) {
+		o := parse(t, "--signal-mode=pull", "--kubelet-insecure-skip-verify",
+			"--kubelet-client-certificate=client.crt", "--kubelet-client-key=client.key")
+		if !o.kubeletInsecureTLS {
+			t.Fatal("expected kubelet TLS verification to be disabled")
+		}
+	})
 }
 
 func TestBuildClientsAndElectorWiring(t *testing.T) {
@@ -416,4 +543,136 @@ func TestBuildHeartbeatAuthenticatorOIDCAndOriginScoping(t *testing.T) {
 			t.Fatalf("unexpected additional apiSrv hits: discovery=%d jwks=%d", apiDiscoveryHits.Load(), apiJWKSHits.Load())
 		}
 	})
+}
+
+func TestBuildProberConfig(t *testing.T) {
+	t.Run("inherits CAData but not the API server token", func(t *testing.T) {
+		o := defaultOptions()
+		o.kubeletPort = 10250
+		o.kubeletHealthzPath = " /healthz "
+		origCA := []byte("ca-pem-bytes")
+		baseCfg := &rest.Config{
+			BearerToken: "sa-token",
+			TLSClientConfig: rest.TLSClientConfig{
+				CAData: origCA,
+			},
+		}
+
+		pCfg := buildProberConfig(o, baseCfg)
+		if !bytes.Equal(pCfg.CAData, origCA) || pCfg.BearerToken != "" || pCfg.BearerTokenFile != "" || pCfg.Path != "/healthz" {
+			t.Fatalf("unexpected prober config: %+v", pCfg)
+		}
+		origCA[0] = 'X'
+		if pCfg.CAData[0] == 'X' {
+			t.Fatalf("expected CAData to be cloned")
+		}
+	})
+
+	t.Run("inherits CAFile but not the API server token file", func(t *testing.T) {
+		o := defaultOptions()
+		baseCfg := &rest.Config{
+			BearerTokenFile: "/var/run/secrets/token",
+			TLSClientConfig: rest.TLSClientConfig{
+				CAFile: "/var/run/secrets/ca.crt",
+			},
+		}
+		pCfg := buildProberConfig(o, baseCfg)
+		if pCfg.CAFile != "/var/run/secrets/ca.crt" || pCfg.BearerTokenFile != "" || pCfg.BearerToken != "" {
+			t.Fatalf("unexpected prober config: %+v", pCfg)
+		}
+	})
+
+	t.Run("explicit kubeletCAFile skips baseCfg CA", func(t *testing.T) {
+		o := defaultOptions()
+		o.kubeletCAFile = "/etc/kubelet/ca.crt"
+		baseCfg := &rest.Config{
+			TLSClientConfig: rest.TLSClientConfig{
+				CAFile: "/var/run/secrets/ca.crt",
+				CAData: []byte("cluster-ca"),
+			},
+		}
+		pCfg := buildProberConfig(o, baseCfg)
+		if pCfg.CAFile != "/etc/kubelet/ca.crt" || len(pCfg.CAData) != 0 {
+			t.Fatalf("unexpected prober CA config: %+v", pCfg)
+		}
+	})
+
+	t.Run("insecure TLS inherits neither CA nor API server credentials", func(t *testing.T) {
+		o := defaultOptions()
+		o.kubeletInsecureTLS = true
+		baseCfg := &rest.Config{
+			BearerToken:     "sa-token",
+			BearerTokenFile: "/var/run/secrets/token",
+			TLSClientConfig: rest.TLSClientConfig{
+				CAFile: "/var/run/secrets/ca.crt",
+				CAData: []byte("cluster-ca"),
+			},
+		}
+		pCfg := buildProberConfig(o, baseCfg)
+		if !pCfg.InsecureTLS || pCfg.CAFile != "" || len(pCfg.CAData) != 0 || pCfg.BearerToken != "" || pCfg.BearerTokenFile != "" {
+			t.Fatalf("unexpected insecure prober config: %+v", pCfg)
+		}
+	})
+
+	t.Run("explicit kubeletBearerTokenFile overrides baseCfg token", func(t *testing.T) {
+		o := defaultOptions()
+		o.kubeletBearerTokenFile = "/etc/kubelet/token"
+		baseCfg := &rest.Config{
+			BearerToken:     "sa-token",
+			BearerTokenFile: "/var/run/secrets/token",
+		}
+		pCfg := buildProberConfig(o, baseCfg)
+		if pCfg.BearerTokenFile != "/etc/kubelet/token" || pCfg.BearerToken != "" {
+			t.Fatalf("unexpected bearer token config: %+v", pCfg)
+		}
+	})
+
+	t.Run("mTLS uses only the explicit kubelet credentials", func(t *testing.T) {
+		o := defaultOptions()
+		o.kubeletCertFile = "/etc/kubelet/client.crt"
+		o.kubeletKeyFile = "/etc/kubelet/client.key"
+		baseCfg := &rest.Config{
+			BearerToken:     "sa-token",
+			BearerTokenFile: "/var/run/secrets/token",
+		}
+		pCfg := buildProberConfig(o, baseCfg)
+		if pCfg.CertFile != "/etc/kubelet/client.crt" || pCfg.KeyFile != "/etc/kubelet/client.key" ||
+			pCfg.BearerToken != "" || pCfg.BearerTokenFile != "" {
+			t.Fatalf("unexpected mTLS prober config: %+v", pCfg)
+		}
+	})
+}
+
+func TestPullModeHealthzHandler(t *testing.T) {
+	h := pullModeHealthzHandler()
+	tests := []struct {
+		method     string
+		path       string
+		wantStatus int
+		wantBody   string
+		wantAllow  string
+	}{
+		{method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK, wantBody: "ok\n"},
+		{method: http.MethodHead, path: "/healthz", wantStatus: http.StatusOK},
+		{method: http.MethodGet, path: "/readyz", wantStatus: http.StatusOK, wantBody: "ok\n"},
+		{method: http.MethodPost, path: "/healthz", wantStatus: http.StatusMethodNotAllowed, wantAllow: "GET, HEAD"},
+		{method: http.MethodPost, path: "/v1/heartbeat", wantStatus: http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
+				t.Fatalf("body = %q, want %q", rec.Body.String(), tc.wantBody)
+			}
+			if tc.wantAllow != "" && rec.Header().Get("Allow") != tc.wantAllow {
+				t.Fatalf("Allow = %q, want %q", rec.Header().Get("Allow"), tc.wantAllow)
+			}
+		})
+	}
 }

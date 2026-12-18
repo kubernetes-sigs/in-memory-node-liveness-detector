@@ -57,6 +57,7 @@ import (
 
 	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/detector"
 	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/heartbeat"
+	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/prober"
 )
 
 // TestPushModeNodeLivenessDetector exercises the default push path
@@ -286,6 +287,133 @@ func TestPushModeNodeLivenessDetector(t *testing.T) {
 
 	// Verify real kube-apiserver enforces uid and resourceVersion SMP preconditions.
 	assertSMPPreconditions(ctx, t, cs, demotedNode, hbTime)
+}
+
+// TestPullModeKubeletHealthzFallback verifies the optional --signal-mode=pull
+// KubeletHealthzProber adapter works through the same detector.Observer interface.
+func TestPullModeKubeletHealthzFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	kubeCfg := startTestAPIServer(ctx, t)
+	clientCfg := restclient.CopyConfig(kubeCfg)
+	clientCfg.QPS = -1
+	cs := clientset.NewForConfigOrDie(clientCfg)
+
+	var failingUnhealthy atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("node") == "node-pull-failing" && failingUnhealthy.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("[-]syncloop failed\n"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi: %v", err)
+	}
+
+	baseRT := srv.Client().Transport
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			if cloned.URL.Path == "/healthz-failing" {
+				cloned.URL.Path = "/healthz"
+				q := cloned.URL.Query()
+				q.Set("node", "node-pull-failing")
+				cloned.URL.RawQuery = q.Encode()
+			}
+			return baseRT.RoundTrip(cloned)
+		}),
+	}
+
+	healthyProber, err := prober.NewKubeletHealthzProber(prober.KubeletHealthzConfig{
+		Port:       port,
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatalf("NewKubeletHealthzProber: %v", err)
+	}
+	failingProber, err := prober.NewKubeletHealthzProber(prober.KubeletHealthzConfig{
+		Port:       port,
+		Path:       "/healthz-failing",
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatalf("NewKubeletHealthzProber(failing): %v", err)
+	}
+
+	routingObserver := observerFunc(func(pCtx context.Context, node *corev1.Node) (bool, error) {
+		if node.Name == "node-pull-failing" {
+			return failingProber.Observe(pCtx, node)
+		}
+		return healthyProber.Observe(pCtx, node)
+	})
+
+	hbTime := metav1.NewTime(time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second))
+	transTime := metav1.NewTime(hbTime.Add(-10 * time.Minute))
+	for _, name := range []string{"node-pull-healthy-1", "node-pull-healthy-2", "node-pull-failing"} {
+		createReadyNode(ctx, t, cs, name, host, hbTime, transTime)
+	}
+
+	factory := informers.NewSharedInformerFactory(cs, 0)
+	nodeInformer := factory.Core().V1().Nodes()
+
+	cfg := detector.DefaultConfig()
+	cfg.ProbeInterval = 100 * time.Millisecond
+	cfg.ProbeTimeout = 1 * time.Second
+	cfg.FailureThreshold = 2
+	cfg.WarmUpDuration = 0
+	cfg.NodeStartupGrace = 0
+
+	det, err := detector.New(cs, nodeInformer, routingObserver, cfg)
+	if err != nil {
+		t.Fatalf("detector.New: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+	stopRun := func() {
+		cancelRun()
+		wg.Wait()
+	}
+	defer stopRun()
+
+	factory.Start(runCtx.Done())
+	for typ, synced := range factory.WaitForCacheSync(runCtx.Done()) {
+		if !synced {
+			t.Fatalf("informer cache %v failed to sync", typ)
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := det.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errCh <- fmt.Errorf("detector.Run: %w", err)
+		}
+	}()
+
+	failingUnhealthy.Store(true)
+
+	demotedNode := waitForNodeReadyStatus(ctx, t, cs, "node-pull-failing", corev1.ConditionUnknown, 10*time.Second)
+	assertDemotedConditionsPreserved(t, demotedNode, hbTime, transTime)
+	assertNodeReadyStatus(ctx, t, cs, "node-pull-healthy-1", corev1.ConditionTrue)
+	assertNodeReadyStatus(ctx, t, cs, "node-pull-healthy-2", corev1.ConditionTrue)
+
+	stopRun()
+	close(errCh)
+	for runErr := range errCh {
+		t.Fatalf("unexpected background error: %v", runErr)
+	}
 }
 
 func createReadyNode(
@@ -712,4 +840,16 @@ func generateSelfSignedCert(t *testing.T, dir string) ([]byte, string, string) {
 		t.Fatalf("writing keyFile: %v", err)
 	}
 	return certPEM, certFile, keyFile
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type observerFunc func(context.Context, *corev1.Node) (bool, error)
+
+func (f observerFunc) Observe(ctx context.Context, node *corev1.Node) (bool, error) {
+	return f(ctx, node)
 }

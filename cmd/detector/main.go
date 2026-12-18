@@ -15,9 +15,10 @@ limitations under the License.
 */
 
 // Command detector runs the KEP-6371 in-memory external node liveness detector.
-// It receives authenticated HTTP heartbeats pushed from a hostNetwork DaemonSet
-// agent (probing local 127.0.0.1:10248/healthz) and marks timed-out nodes
-// Ready=Unknown.
+// By default it receives authenticated HTTP heartbeats pushed from a
+// hostNetwork DaemonSet agent (probing local 127.0.0.1:10248/healthz) and
+// marks timed-out nodes Ready=Unknown; direct HTTPS kubelet :10250/healthz
+// pull probing is also available via --signal-mode=pull.
 package main
 
 import (
@@ -30,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,10 +53,12 @@ import (
 
 	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/detector"
 	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/heartbeat"
+	"sigs.k8s.io/in-memory-node-liveness-detector/pkg/prober"
 )
 
 const (
 	signalModePush = "push"
+	signalModePull = "pull"
 
 	authModeOIDCJWKS     = "oidc-jwks"
 	authModeSharedSecret = "shared-secret"
@@ -79,6 +83,15 @@ type options struct {
 	oidcAllowedSubjects    []string
 	heartbeatSharedSecFile string
 
+	// Pull-mode (optional) kubelet :10250/healthz prober options.
+	kubeletPort            int
+	kubeletHealthzPath     string
+	kubeletCAFile          string
+	kubeletCertFile        string
+	kubeletKeyFile         string
+	kubeletBearerTokenFile string
+	kubeletInsecureTLS     bool
+
 	// Leader election (KEP-6361 WriteGate + Recovery).
 	leaderElect                 bool
 	leaderElectLeaseNamespace   string
@@ -99,6 +112,8 @@ func defaultOptions() *options {
 		heartbeatAuthMode:           authModeOIDCJWKS,
 		oidcAudience:                heartbeat.DefaultAudience,
 		oidcAllowedSubjects:         []string{heartbeat.DefaultAgentSubject},
+		kubeletPort:                 prober.DefaultKubeletPort,
+		kubeletHealthzPath:          prober.DefaultHealthzPath,
 		leaderElect:                 false,
 		leaderElectLeaseNamespace:   "kube-system",
 		leaderElectLeaseName:        "in-memory-node-liveness-detector",
@@ -113,10 +128,10 @@ func (o *options) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.kubeconfig, "kubeconfig", o.kubeconfig, "Path to a kubeconfig file; uses in-cluster configuration when empty.")
 	fs.DurationVar(&o.resyncPeriod, "resync-period", o.resyncPeriod, "Informer resync period (0 disables periodic full resyncs).")
 	fs.StringVar(&o.nodeSelector, "node-selector", o.nodeSelector, "Optional label selector restricting which Nodes are monitored (e.g. kubernetes.io/os=linux).")
-	fs.StringVar(&o.signalMode, "signal-mode", o.signalMode, "Out-of-band signal mode: 'push' (DaemonSet heartbeat receiver).")
+	fs.StringVar(&o.signalMode, "signal-mode", o.signalMode, "Out-of-band signal mode: 'push' (default DaemonSet heartbeat receiver) or 'pull' (direct HTTPS kubelet /healthz prober).")
 
 	fs.DurationVar(&o.detectorCfg.ProbeInterval, "probe-interval", o.detectorCfg.ProbeInterval, "Interval between node liveness evaluation passes.")
-	fs.DurationVar(&o.detectorCfg.ProbeTimeout, "probe-timeout", o.detectorCfg.ProbeTimeout, "Per-node observation timeout.")
+	fs.DurationVar(&o.detectorCfg.ProbeTimeout, "probe-timeout", o.detectorCfg.ProbeTimeout, "Per-node observation timeout. In pull mode, allow time for kubelet authentication and authorization webhook retries.")
 	fs.IntVar(&o.detectorCfg.ProbeConcurrency, "probe-concurrency", o.detectorCfg.ProbeConcurrency, "Maximum concurrent node observations per pass.")
 	fs.IntVar(&o.detectorCfg.FailureThreshold, "failure-threshold", o.detectorCfg.FailureThreshold, "Consecutive unhealthy passes required before demoting a node (>= 2).")
 	fs.DurationVar(&o.detectorCfg.WarmUpDuration, "warmup-duration", o.detectorCfg.WarmUpDuration, "Startup/failover warm-up duration during which demotions are deferred.")
@@ -133,7 +148,7 @@ func (o *options) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.detectorCfg.Reason, "reason", o.detectorCfg.Reason, "Node Ready=Unknown condition reason (must not be NodeStatusUnknown).")
 	fs.StringVar(&o.detectorCfg.Message, "message", o.detectorCfg.Message, "Node Ready=Unknown condition message.")
 
-	fs.StringVar(&o.heartbeatListenAddr, "heartbeat-listen-addr", o.heartbeatListenAddr, "Listen address for the push-mode heartbeat HTTP server (and /healthz /readyz).")
+	fs.StringVar(&o.heartbeatListenAddr, "heartbeat-listen-addr", o.heartbeatListenAddr, "Listen address for /healthz and /readyz (plus /v1/heartbeat in push mode; empty disables the listener in pull mode).")
 	fs.DurationVar(&o.heartbeatGracePeriod, "heartbeat-grace-period", o.heartbeatGracePeriod, "Maximum heartbeat age before a node is observed unhealthy in push mode (must exceed DaemonSet rollout duration).")
 	fs.StringVar(&o.heartbeatAuthMode, "heartbeat-auth-mode", o.heartbeatAuthMode, "Heartbeat authentication mode in push mode: 'oidc-jwks' (default, verifies bound SA node.name JWTs locally) or 'shared-secret'.")
 	fs.StringVar(&o.oidcDiscoveryURL, "oidc-discovery-url", o.oidcDiscoveryURL, "Override OIDC discovery URL (defaults to <apiserver>/.well-known/openid-configuration).")
@@ -142,6 +157,14 @@ func (o *options) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.oidcAudience, "oidc-audience", o.oidcAudience, "Required JWT audience claim for push heartbeats.")
 	fs.StringSliceVar(&o.oidcAllowedSubjects, "oidc-allowed-subjects", o.oidcAllowedSubjects, "Allowed JWT subject(s) for push heartbeats (defaults to kube-system agent ServiceAccount when empty).")
 	fs.StringVar(&o.heartbeatSharedSecFile, "heartbeat-shared-secret-file", o.heartbeatSharedSecFile, "Path to bearer token file when --heartbeat-auth-mode=shared-secret.")
+
+	fs.IntVar(&o.kubeletPort, "kubelet-port", o.kubeletPort, "HTTPS port on each node's kubelet serving /healthz (pull mode).")
+	fs.StringVar(&o.kubeletHealthzPath, "kubelet-healthz-path", o.kubeletHealthzPath, "HTTP path probed on each node's kubelet (pull mode).")
+	fs.StringVar(&o.kubeletCAFile, "kubelet-certificate-authority", o.kubeletCAFile, "CA bundle for verifying kubelet serving certificates in pull mode (defaults to the API server CA).")
+	fs.StringVar(&o.kubeletCertFile, "kubelet-client-certificate", o.kubeletCertFile, "Client certificate for mTLS authentication to kubelet in pull mode.")
+	fs.StringVar(&o.kubeletKeyFile, "kubelet-client-key", o.kubeletKeyFile, "Client private key for mTLS authentication to kubelet in pull mode.")
+	fs.StringVar(&o.kubeletBearerTokenFile, "kubelet-bearer-token-file", o.kubeletBearerTokenFile, "Dedicated bearer token file for pull mode instead of a client certificate and key. The detector's API server token is never used implicitly.")
+	fs.BoolVar(&o.kubeletInsecureTLS, "kubelet-insecure-skip-verify", o.kubeletInsecureTLS, "Skip kubelet serving certificate verification in pull mode (unsafe; incompatible with bearer tokens).")
 
 	fs.BoolVar(&o.leaderElect, "leader-elect", o.leaderElect, "Enable Lease-based leader election with KEP-6361 WriteGate and Recovery.")
 	fs.StringVar(&o.leaderElectLeaseNamespace, "leader-elect-lease-namespace", o.leaderElectLeaseNamespace, "Namespace of the leader election Lease object.")
@@ -168,35 +191,69 @@ func (o *options) validate() error {
 		return err
 	}
 
-	if o.signalMode != signalModePush {
-		return fmt.Errorf("unsupported --signal-mode %q (want %q)", o.signalMode, signalModePush)
-	}
-	listenAddr := strings.TrimSpace(o.heartbeatListenAddr)
-	if listenAddr == "" {
-		return fmt.Errorf("--heartbeat-listen-addr must not be empty in push mode")
-	}
-	_, portStr, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return fmt.Errorf("invalid --heartbeat-listen-addr %q: %w", o.heartbeatListenAddr, err)
-	}
-	if port, err := strconv.Atoi(portStr); err != nil || port < 0 || port > 65535 {
-		return fmt.Errorf("invalid --heartbeat-listen-addr port %q: must be between 0 and 65535", portStr)
-	}
-	o.heartbeatListenAddr = listenAddr
-	if o.heartbeatGracePeriod <= 0 {
-		return fmt.Errorf("--heartbeat-grace-period (%v) must be positive in push mode", o.heartbeatGracePeriod)
-	}
-	switch o.heartbeatAuthMode {
-	case authModeOIDCJWKS:
-		if strings.TrimSpace(o.oidcAudience) == "" {
-			return fmt.Errorf("--oidc-audience must not be empty when --heartbeat-auth-mode=%s", authModeOIDCJWKS)
+	switch o.signalMode {
+	case signalModePush:
+		if strings.TrimSpace(o.heartbeatListenAddr) == "" {
+			return fmt.Errorf("--heartbeat-listen-addr must not be empty in push mode")
 		}
-	case authModeSharedSecret:
-		if strings.TrimSpace(o.heartbeatSharedSecFile) == "" {
-			return fmt.Errorf("--heartbeat-shared-secret-file must be set when --heartbeat-auth-mode=%s", authModeSharedSecret)
+		listenAddr, err := validateListenAddr(o.heartbeatListenAddr)
+		if err != nil {
+			return err
+		}
+		o.heartbeatListenAddr = listenAddr
+		if o.heartbeatGracePeriod <= 0 {
+			return fmt.Errorf("--heartbeat-grace-period (%v) must be positive in push mode", o.heartbeatGracePeriod)
+		}
+		switch o.heartbeatAuthMode {
+		case authModeOIDCJWKS:
+			if strings.TrimSpace(o.oidcAudience) == "" {
+				return fmt.Errorf("--oidc-audience must not be empty when --heartbeat-auth-mode=%s", authModeOIDCJWKS)
+			}
+		case authModeSharedSecret:
+			if strings.TrimSpace(o.heartbeatSharedSecFile) == "" {
+				return fmt.Errorf("--heartbeat-shared-secret-file must be set when --heartbeat-auth-mode=%s", authModeSharedSecret)
+			}
+		default:
+			return fmt.Errorf("unsupported --heartbeat-auth-mode %q (want %q or %q)", o.heartbeatAuthMode, authModeOIDCJWKS, authModeSharedSecret)
+		}
+	case signalModePull:
+		if o.kubeletPort < 1 || o.kubeletPort > 65535 {
+			return fmt.Errorf("--kubelet-port (%d) must be in [1, 65535]", o.kubeletPort)
+		}
+		o.kubeletHealthzPath = strings.TrimSpace(o.kubeletHealthzPath)
+		if o.kubeletHealthzPath == "" || strings.ContainsAny(o.kubeletHealthzPath, " \t\r\n?#") {
+			return fmt.Errorf("--kubelet-healthz-path (%q) must be non-empty and must not contain whitespace, query, or fragment", o.kubeletHealthzPath)
+		}
+		o.kubeletCAFile = strings.TrimSpace(o.kubeletCAFile)
+		o.kubeletCertFile = strings.TrimSpace(o.kubeletCertFile)
+		o.kubeletKeyFile = strings.TrimSpace(o.kubeletKeyFile)
+		o.kubeletBearerTokenFile = strings.TrimSpace(o.kubeletBearerTokenFile)
+		if (o.kubeletCertFile == "") != (o.kubeletKeyFile == "") {
+			return fmt.Errorf("--kubelet-client-certificate and --kubelet-client-key must both be set or both be empty")
+		}
+		if o.kubeletInsecureTLS && o.kubeletCAFile != "" {
+			return fmt.Errorf("--kubelet-certificate-authority cannot be combined with --kubelet-insecure-skip-verify")
+		}
+		if o.kubeletCertFile != "" && o.kubeletBearerTokenFile != "" {
+			return fmt.Errorf("--kubelet-client-certificate cannot be combined with --kubelet-bearer-token-file")
+		}
+		if o.kubeletCertFile == "" && o.kubeletBearerTokenFile == "" {
+			return fmt.Errorf("pull mode requires --kubelet-client-certificate and --kubelet-client-key or --kubelet-bearer-token-file")
+		}
+		if o.kubeletInsecureTLS && o.kubeletBearerTokenFile != "" {
+			return fmt.Errorf("--kubelet-bearer-token-file cannot be combined with --kubelet-insecure-skip-verify")
+		}
+		if strings.TrimSpace(o.heartbeatListenAddr) != "" {
+			listenAddr, err := validateListenAddr(o.heartbeatListenAddr)
+			if err != nil {
+				return err
+			}
+			o.heartbeatListenAddr = listenAddr
+		} else {
+			o.heartbeatListenAddr = ""
 		}
 	default:
-		return fmt.Errorf("unsupported --heartbeat-auth-mode %q (want %q or %q)", o.heartbeatAuthMode, authModeOIDCJWKS, authModeSharedSecret)
+		return fmt.Errorf("unsupported --signal-mode %q (want %q or %q)", o.signalMode, signalModePush, signalModePull)
 	}
 
 	if o.leaderElect {
@@ -226,6 +283,18 @@ func (o *options) validate() error {
 		}
 	}
 	return nil
+}
+
+func validateListenAddr(addr string) (string, error) {
+	listenAddr := strings.TrimSpace(addr)
+	_, portStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", fmt.Errorf("invalid --heartbeat-listen-addr %q: %w", addr, err)
+	}
+	if port, err := strconv.Atoi(portStr); err != nil || port < 0 || port > 65535 {
+		return "", fmt.Errorf("invalid --heartbeat-listen-addr port %q: must be between 0 and 65535", portStr)
+	}
+	return listenAddr, nil
 }
 
 func normalizedOrigin(rawURL string) (scheme, host, port string, ok bool) {
@@ -295,6 +364,40 @@ func buildOIDCHTTPClient(baseCfg *rest.Config, defaultTransport http.RoundTrippe
 			defaultTransport: defaultTransport,
 		},
 	}, nil
+}
+
+func buildProberConfig(o *options, baseCfg *rest.Config) prober.KubeletHealthzConfig {
+	pCfg := prober.KubeletHealthzConfig{
+		Port:            o.kubeletPort,
+		Path:            strings.TrimSpace(o.kubeletHealthzPath),
+		CAFile:          strings.TrimSpace(o.kubeletCAFile),
+		CertFile:        strings.TrimSpace(o.kubeletCertFile),
+		KeyFile:         strings.TrimSpace(o.kubeletKeyFile),
+		BearerTokenFile: strings.TrimSpace(o.kubeletBearerTokenFile),
+		InsecureTLS:     o.kubeletInsecureTLS,
+	}
+	// Only reuse the CA. Kubelets must not receive the detector's API server credentials.
+	if !o.kubeletInsecureTLS && pCfg.CAFile == "" && baseCfg != nil {
+		pCfg.CAFile = strings.TrimSpace(baseCfg.CAFile)
+		pCfg.CAData = slices.Clone(baseCfg.CAData)
+	}
+	return pCfg
+}
+
+func pullModeHealthzHandler() http.Handler {
+	mux := http.NewServeMux()
+	handleOK := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	}
+	mux.HandleFunc("/healthz", handleOK)
+	mux.HandleFunc("/readyz", handleOK)
+	return mux
 }
 
 func buildHeartbeatAuthenticator(ctx context.Context, o *options, baseCfg *rest.Config) (heartbeat.Authenticator, error) {
@@ -455,11 +558,12 @@ func run(ctx context.Context, o *options) error {
 	var (
 		observer       detector.Observer
 		heartbeatStore *heartbeat.Store
-		hbSrv          *heartbeat.Server
+		httpHandler    http.Handler
 		srvErrCh       = make(chan error, 1)
 	)
 
-	if o.signalMode == signalModePush {
+	switch o.signalMode {
+	case signalModePush:
 		heartbeatStore, err = heartbeat.NewStore(heartbeat.StoreConfig{
 			GracePeriod:      o.heartbeatGracePeriod,
 			FailoverWarmUp:   o.detectorCfg.WarmUpDuration,
@@ -472,11 +576,21 @@ func run(ctx context.Context, o *options) error {
 		if err != nil {
 			return err
 		}
-		hbSrv, err = heartbeat.NewServer(heartbeatStore, auth)
+		hbSrv, err := heartbeat.NewServer(heartbeatStore, auth)
 		if err != nil {
 			return err
 		}
+		httpHandler = hbSrv.Handler()
 		observer = heartbeatStore
+
+	case signalModePull:
+		observer, err = prober.NewKubeletHealthzProber(buildProberConfig(o, baseCfg))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(o.heartbeatListenAddr) != "" {
+			httpHandler = pullModeHealthzHandler()
+		}
 	}
 
 	var det *detector.Detector
@@ -529,23 +643,29 @@ func run(ctx context.Context, o *options) error {
 		return err
 	}
 
-	if hbSrv != nil {
+	if httpHandler != nil {
 		ln, err := net.Listen("tcp", o.heartbeatListenAddr)
 		if err != nil {
 			return fmt.Errorf("listening on %s: %w", o.heartbeatListenAddr, err)
 		}
 		httpSrv := &http.Server{
-			Handler:           hbSrv.Handler(),
+			Handler:           httpHandler,
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		}
-		logger.Info("Starting push-mode heartbeat HTTP server",
-			"addr", ln.Addr().String(),
-			"authMode", o.heartbeatAuthMode,
-			"gracePeriod", o.heartbeatGracePeriod,
-		)
+		if o.signalMode == signalModePush {
+			logger.Info("Starting push-mode heartbeat HTTP server",
+				"addr", ln.Addr().String(),
+				"authMode", o.heartbeatAuthMode,
+				"gracePeriod", o.heartbeatGracePeriod,
+			)
+		} else {
+			logger.Info("Starting pull-mode healthz HTTP server",
+				"addr", ln.Addr().String(),
+			)
+		}
 		go func() {
 			if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				srvErrCh <- err
@@ -560,7 +680,7 @@ func run(ctx context.Context, o *options) error {
 			select {
 			case err := <-srvErrCh:
 				select {
-				case runErrCh <- fmt.Errorf("heartbeat HTTP server failed: %w", err):
+				case runErrCh <- fmt.Errorf("HTTP server failed: %w", err):
 				default:
 				}
 				cancelRun()
