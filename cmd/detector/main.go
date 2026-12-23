@@ -139,7 +139,7 @@ func (o *options) addFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&o.detectorCfg.GracefulShutdownGrace, "graceful-shutdown-grace", o.detectorCfg.GracefulShutdownGrace, "Maximum duration a graceful-shutdown Ready=False node stays exempt from demotion (0 disables exemption).")
 	fs.DurationVar(&o.detectorCfg.RecoveryBackoffBase, "recovery-backoff-base", o.detectorCfg.RecoveryBackoffBase, "Initial cooldown duration after a demoted node recovers Ready=True/False (0 disables cooldown).")
 	fs.DurationVar(&o.detectorCfg.RecoveryBackoffMax, "recovery-backoff-max", o.detectorCfg.RecoveryBackoffMax, "Maximum exponential cooldown duration after repeated demotion/recovery cycles.")
-	fs.IntVar(&o.detectorCfg.MaxConsecutivePauseResets, "max-pause-resets", o.detectorCfg.MaxConsecutivePauseResets, "Maximum consecutive monotonic-clock stall resets before failure counts are preserved.")
+	fs.IntVar(&o.detectorCfg.MaxConsecutivePauseResets, "max-pause-resets", o.detectorCfg.MaxConsecutivePauseResets, "Maximum monotonic-clock stall resets before failure counts are preserved. The count clears after --failure-threshold on-time passes in a row.")
 	fs.IntVar(&o.detectorCfg.DemotionsPerPass, "demotions-per-pass", o.detectorCfg.DemotionsPerPass, "Maximum number of nodes demoted to Ready=Unknown in a single pass.")
 	fs.Float64Var(&o.detectorCfg.MassFailureThreshold, "mass-failure-threshold", o.detectorCfg.MassFailureThreshold, "Fraction of failing nodes in (0, 1] above which demotions are deferred on clusters with > 2 nodes.")
 	fs.DurationVar(&o.detectorCfg.MaxMassDeferral, "max-mass-deferral", o.detectorCfg.MaxMassDeferral, "Maximum duration mass-failure deferral suppresses demotions before capped demotions proceed.")

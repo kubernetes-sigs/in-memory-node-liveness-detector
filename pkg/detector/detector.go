@@ -227,6 +227,7 @@ type Detector struct {
 	startedAt              time.Time
 	lastPassAt             time.Time
 	consecutivePauseResets int
+	onTimePassStreak       int
 	massDeferralSince      time.Time
 	states                 map[string]*nodeState
 }
@@ -302,6 +303,7 @@ func (d *Detector) Run(ctx context.Context) error {
 	d.startedAt = d.clock.Now()
 	d.lastPassAt = time.Time{}
 	d.consecutivePauseResets = 0
+	d.onTimePassStreak = 0
 	d.massDeferralSince = time.Time{}
 	d.RunOnePass(ctx)
 
@@ -362,6 +364,7 @@ func (d *Detector) RunOnePass(ctx context.Context) {
 	// so a chronically starved detector cannot remain silent indefinitely.
 	if !d.lastPassAt.IsZero() && passStart.Sub(d.lastPassAt) > 2*d.cfg.ProbeInterval {
 		d.consecutivePauseResets++
+		d.onTimePassStreak = 0
 		if d.consecutivePauseResets <= d.cfg.MaxConsecutivePauseResets {
 			logger.Info("Detected pass stall exceeding 2x probeInterval; resetting consecutive failure counts",
 				"elapsed", passStart.Sub(d.lastPassAt),
@@ -382,7 +385,12 @@ func (d *Detector) RunOnePass(ctx context.Context) {
 			)
 		}
 	} else if !d.lastPassAt.IsZero() {
-		d.consecutivePauseResets = 0
+		// Clear the count only after enough on-time passes to confirm a failure.
+		// Clearing it sooner would let recurring stalls hide a dead node forever.
+		d.onTimePassStreak++
+		if d.onTimePassStreak >= d.cfg.FailureThreshold {
+			d.consecutivePauseResets = 0
+		}
 	}
 	defer func() {
 		d.lastPassAt = d.clock.Now()

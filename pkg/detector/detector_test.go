@@ -536,6 +536,76 @@ func TestBoundedConsecutivePauseResets(t *testing.T) {
 	}
 }
 
+// Recurring stalls must not hide a dead node, however late and on-time passes
+// are mixed. With these thresholds every possible sequence demotes by pass 9.
+func TestRecurringStallsCannotHideDeadNode(t *testing.T) {
+	const (
+		maxPasses = 9
+		onTime    = 10 * time.Second
+		late      = 25 * time.Second
+	)
+	hb := time.Date(2026, 12, 4, 11, 50, 0, 0, time.UTC)
+
+	for seq := range 1 << (maxPasses - 1) {
+		h := newTestHarness(t, func(c *Config) {
+			c.ProbeInterval = onTime
+			c.FailureThreshold = 3
+			c.MaxConsecutivePauseResets = 3
+		}, makeReadyNode("node-1", "100", hb, hb))
+		h.observer.set("node-1", false, nil)
+
+		demoted := false
+		h.client.PrependReactor("patch", "nodes", func(testingk8s.Action) (bool, runtime.Object, error) {
+			demoted = true
+			return false, nil, nil
+		})
+
+		h.detector.RunOnePass(context.Background())
+		var gaps []time.Duration
+		for i := 0; i < maxPasses-1 && !demoted; i++ {
+			gap := onTime
+			if seq>>i&1 == 1 {
+				gap = late
+			}
+			gaps = append(gaps, gap)
+			h.clk.Step(gap)
+			h.detector.RunOnePass(context.Background())
+		}
+		if !demoted {
+			t.Errorf("dead node not demoted within %d passes; gaps between passes: %v", maxPasses, gaps)
+		}
+	}
+}
+
+func TestPauseResetsClearOnlyAfterFailureThresholdOnTimePasses(t *testing.T) {
+	hb := time.Date(2026, 12, 4, 11, 50, 0, 0, time.UTC)
+	h := newTestHarness(t, func(c *Config) {
+		c.ProbeInterval = 10 * time.Second
+		c.FailureThreshold = 3
+	}, makeReadyNode("node-1", "100", hb, hb))
+
+	h.detector.RunOnePass(context.Background())
+	for i, step := range []struct {
+		gap        time.Duration
+		wantResets int
+	}{
+		{25 * time.Second, 1},
+		{10 * time.Second, 1},
+		{10 * time.Second, 1},
+		{25 * time.Second, 2}, // A stall restarts the on-time streak.
+		{10 * time.Second, 2},
+		{10 * time.Second, 2},
+		{10 * time.Second, 0},
+		{25 * time.Second, 1},
+	} {
+		h.clk.Step(step.gap)
+		h.detector.RunOnePass(context.Background())
+		if got := h.detector.consecutivePauseResets; got != step.wantResets {
+			t.Fatalf("step %d (gap %v): consecutivePauseResets = %d, want %d", i, step.gap, got, step.wantResets)
+		}
+	}
+}
+
 func TestFresherLiveHeartbeatResetsOnsetAndTripsConsistencyCircuitBreaker(t *testing.T) {
 	hb1 := time.Date(2026, 12, 4, 11, 50, 0, 0, time.UTC)
 	hb2 := hb1.Add(30 * time.Second)

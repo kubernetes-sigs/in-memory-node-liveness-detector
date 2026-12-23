@@ -111,6 +111,10 @@ For heterogeneous clusters where only a subset of nodes run the agent DaemonSet,
 pass `--node-selector=<selector>` (for example, `kubernetes.io/os=linux`) to
 `/detector`.
 
+**Small clusters:** With up to about 20 nodes, set the agent's
+`--heartbeat-interval` to `1s`. If the detector is starved of CPU or its VM
+freezes, frequent heartbeats keep it from mistaking healthy nodes for dead ones.
+
 ### Pull mode
 
 For `--signal-mode=pull`, omit the agent DaemonSet and configure the detector
