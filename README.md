@@ -97,7 +97,7 @@ Enable KEP-6371 in the safe rollout order:
 
 For rollback, reverse the order: re-enable kubelet `enableNodeLease: true`
 first, verify `kube-node-lease` Leases are being renewed, then switch
-`kube-controller-manager` back to `--node-liveness-source=lease`.
+`kube-controller-manager` back to `--node-liveness-source=kubelet`.
 
 ### Deploy manifests
 
